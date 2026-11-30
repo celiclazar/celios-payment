@@ -6,6 +6,7 @@ use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Transparently encrypts gateway settings arrays at rest while remaining
@@ -33,7 +34,14 @@ class EncryptedArray implements CastsAttributes
                 $decoded = json_decode($decrypted, true);
 
                 return is_array($decoded) ? $decoded : [];
-            } catch (DecryptException) {
+            } catch (DecryptException $e) {
+                Log::error('[Payment] Failed to decrypt encrypted gateway settings column', [
+                    'model' => $model::class,
+                    'id' => $model->getKey(),
+                    'attribute' => $key,
+                    'error' => $e->getMessage(),
+                ]);
+
                 return [];
             }
         }
@@ -50,9 +58,24 @@ class EncryptedArray implements CastsAttributes
             return null;
         }
 
-        $array = is_array($value) ? $value : (json_decode((string) $value, true) ?: []);
-        $json = json_encode($array, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if (is_string($value) && str_starts_with($value, self::PREFIX)) {
+            // Preserve valid already-encrypted payloads instead of wiping them via failed json_decode
+            try {
+                $decrypted = Crypt::decryptString(substr($value, strlen(self::PREFIX)));
+                $decoded = json_decode($decrypted, true);
+                if (is_array($decoded)) {
+                    return $value;
+                }
+            } catch (DecryptException) {
+                // Fall through and treat as empty array
+            }
 
-        return self::PREFIX.Crypt::encryptString((string) $json);
+            return self::PREFIX.Crypt::encryptString('[]');
+        }
+
+        $array = is_array($value) ? $value : (json_decode((string) $value, true) ?: []);
+        $json = json_encode($array, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+
+        return self::PREFIX.Crypt::encryptString($json);
     }
 }

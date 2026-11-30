@@ -11,6 +11,7 @@ class RefundRequest
         public readonly ?string $reason = null,
         public readonly ?string $paymentReference = null,
         public readonly array $metadata = [],
+        public readonly ?string $idempotencyKey = null,
     ) {}
 
     public static function make(string $gatewayTransactionId, float $amount): self
@@ -30,6 +31,7 @@ class RefundRequest
             reason: $reason,
             paymentReference: $this->paymentReference,
             metadata: $this->metadata,
+            idempotencyKey: $this->idempotencyKey,
         );
     }
 
@@ -42,6 +44,7 @@ class RefundRequest
             reason: $this->reason,
             paymentReference: $this->paymentReference,
             metadata: $this->metadata,
+            idempotencyKey: $this->idempotencyKey,
         );
     }
 
@@ -54,6 +57,20 @@ class RefundRequest
             reason: $this->reason,
             paymentReference: $this->paymentReference,
             metadata: array_merge($this->metadata, $metadata),
+            idempotencyKey: $this->idempotencyKey,
+        );
+    }
+
+    public function withIdempotencyKey(string $idempotencyKey): self
+    {
+        return new self(
+            gatewayTransactionId: $this->gatewayTransactionId,
+            amount: $this->amount,
+            currency: $this->currency,
+            reason: $this->reason,
+            paymentReference: $this->paymentReference,
+            metadata: $this->metadata,
+            idempotencyKey: $idempotencyKey,
         );
     }
 }

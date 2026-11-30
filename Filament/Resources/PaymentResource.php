@@ -20,7 +20,9 @@ use Modules\Payment\Enums\PaymentStatus;
 use Modules\Payment\Facades\Payment as PaymentFacade;
 use Modules\Payment\Filament\Resources\PaymentResource\Pages\ListPayments;
 use Modules\Payment\Filament\Resources\PaymentResource\Pages\ViewPayment;
+use Modules\Payment\Filament\Resources\PaymentResource\RelationManagers\TransactionsRelationManager;
 use Modules\Payment\Models\Payment;
+use Modules\Payment\Models\PaymentGatewayConfig;
 
 class PaymentResource extends Resource
 {
@@ -33,6 +35,11 @@ class PaymentResource extends Resource
     protected static string|BackedEnum|null $navigationIcon = 'heroicon-o-credit-card';
 
     protected static ?int $navigationSort = 1;
+
+    public static function canCreate(): bool
+    {
+        return false;
+    }
 
     public static function getNavigationGroup(): ?string
     {
@@ -63,9 +70,20 @@ class PaymentResource extends Resource
                             ->label('Amount')
                             ->content(fn (?Payment $record) => $record ? number_format((float) $record->amount, 2).' '.$record->currency : '—'),
 
+                        Placeholder::make('refunded_amount')
+                            ->label('Refunded / Remaining')
+                            ->content(fn (?Payment $record) => $record
+                                ? number_format($record->getRefundedAmount(), 2).' '.$record->currency
+                                    .' / '.number_format($record->getRemainingRefundableAmount(), 2).' '.$record->currency.' remaining'
+                                : '—'),
+
                         Placeholder::make('status')
                             ->label('Status')
                             ->content(fn (?Payment $record) => $record?->status?->label()),
+
+                        Placeholder::make('description')
+                            ->label('Description')
+                            ->content(fn (?Payment $record) => $record?->description ?: '—'),
 
                         Placeholder::make('paid_at')
                             ->label('Paid At')
@@ -158,21 +176,26 @@ class PaymentResource extends Resource
             ])
             ->filters([
                 SelectFilter::make('gateway')
-                    ->options([
-                        'stripe' => 'Stripe',
-                        'mock' => 'Mock / Sandbox',
-                        'bank_transfer' => 'Bank Transfer',
-                    ]),
+                    ->options(function (): array {
+                        $options = [
+                            'stripe' => 'Stripe',
+                            'mock' => 'Mock / Sandbox',
+                            'bank_transfer' => 'Bank Transfer',
+                        ];
+
+                        foreach (PaymentGatewayConfig::query()->pluck('name', 'code') as $code => $name) {
+                            $options[(string) $code] = (string) $name;
+                        }
+
+                        return $options;
+                    }),
 
                 SelectFilter::make('status')
-                    ->options([
-                        PaymentStatus::PENDING->value => 'Pending',
-                        PaymentStatus::PAID->value => 'Paid',
-                        PaymentStatus::FAILED->value => 'Failed',
-                        PaymentStatus::REFUNDED->value => 'Refunded',
-                        PaymentStatus::PARTIALLY_REFUNDED->value => 'Partially Refunded',
-                        PaymentStatus::ACTION_REQUIRED->value => 'Action Required',
-                    ]),
+                    ->options(
+                        collect(PaymentStatus::cases())
+                            ->mapWithKeys(fn (PaymentStatus $status): array => [$status->value => $status->label()])
+                            ->all()
+                    ),
             ])
             ->recordActions([
                 ViewAction::make(),
@@ -187,11 +210,22 @@ class PaymentResource extends Resource
                     ->action(function (Payment $record) {
                         abort_unless(Gate::allows('update', $record), 403);
 
-                        $record->markAsPaid('manual_'.time());
-                        Notification::make()
-                            ->title('Payment marked as paid successfully')
-                            ->success()
-                            ->send();
+                        try {
+                            PaymentFacade::markAsPaidManually($record, null, [
+                                'marked_by_user_id' => auth()->id(),
+                            ]);
+
+                            Notification::make()
+                                ->title('Payment marked as paid successfully')
+                                ->success()
+                                ->send();
+                        } catch (\Throwable $e) {
+                            Notification::make()
+                                ->title('Unable to mark payment as paid')
+                                ->body($e->getMessage())
+                                ->danger()
+                                ->send();
+                        }
                     }),
 
                 Action::make('refund')
@@ -199,12 +233,13 @@ class PaymentResource extends Resource
                     ->icon('heroicon-o-arrow-uturn-left')
                     ->color('danger')
                     ->authorize('update')
-                    ->visible(fn (Payment $record) => $record->canBeRefunded() && Gate::allows('update', $record))
+                    ->visible(fn (Payment $record) => $record->canBeRefunded() && $record->supportsGatewayRefund() && Gate::allows('update', $record))
                     ->schema([
                         TextInput::make('amount')
                             ->label('Refund Amount')
                             ->numeric()
                             ->required()
+                            ->minValue(0.01)
                             ->default(fn (Payment $record) => $record->getRemainingRefundableAmount())
                             ->maxValue(fn (Payment $record) => $record->getRemainingRefundableAmount()),
                         TextInput::make('reason')
@@ -238,6 +273,13 @@ class PaymentResource extends Resource
                     }),
             ])
             ->defaultSort('id', 'desc');
+    }
+
+    public static function getRelations(): array
+    {
+        return [
+            TransactionsRelationManager::class,
+        ];
     }
 
     public static function getPages(): array

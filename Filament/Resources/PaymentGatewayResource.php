@@ -6,6 +6,7 @@ use BackedEnum;
 use Celios\Core\Filament\Traits\HasModuleToggle;
 use Filament\Actions\EditAction;
 use Filament\Forms\Components\KeyValue;
+use Filament\Forms\Components\Placeholder;
 use Filament\Forms\Components\TagsInput;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
@@ -94,11 +95,140 @@ class PaymentGatewayResource extends Resource
                             ->placeholder('Add currency code and press Enter'),
 
                         KeyValue::make('settings')
-                            ->label('Gateway Credentials & Custom Settings')
-                            ->keyLabel('Setting Key (e.g. secret_key, key, account_number)')
-                            ->valueLabel('Value'),
+                            ->label('Public & Non-Sensitive Settings')
+                            ->keyLabel('Setting Key (e.g. key, recipient_name, account_number, iban)')
+                            ->valueLabel('Value')
+                            ->helperText('Non-sensitive configuration only. Secret keys are managed separately below and never displayed in plaintext.'),
+                    ]),
+
+                Section::make('Encrypted Secret Credentials (Write-Only)')
+                    ->description('Secret values are encrypted at rest and never sent back to the browser. Leave fields blank to preserve existing credentials.')
+                    ->schema([
+                        Placeholder::make('configured_secret_keys')
+                            ->label('Currently Configured Secret Keys')
+                            ->visible(fn (?PaymentGatewayConfig $record) => $record !== null)
+                            ->content(function (?PaymentGatewayConfig $record): string {
+                                if (! $record || ! is_array($record->settings)) {
+                                    return 'None configured';
+                                }
+
+                                $secretKeys = array_keys(self::extractSecretSettings($record->settings));
+
+                                return empty($secretKeys)
+                                    ? 'None configured'
+                                    : implode(', ', $secretKeys);
+                            }),
+
+                        Grid::make(2)
+                            ->schema([
+                                TextInput::make('secret_credentials.secret_key')
+                                    ->label('Secret Key (secret_key)')
+                                    ->password()
+                                    ->revealable()
+                                    ->autocomplete('new-password')
+                                    ->placeholder(fn (?PaymentGatewayConfig $record): string => self::hasSecretKey($record, 'secret_key')
+                                        ? '•••••••• (configured — leave blank to keep)'
+                                        : 'Enter secret key'),
+
+                                TextInput::make('secret_credentials.webhook_secret')
+                                    ->label('Webhook Secret (webhook_secret)')
+                                    ->password()
+                                    ->revealable()
+                                    ->autocomplete('new-password')
+                                    ->placeholder(fn (?PaymentGatewayConfig $record): string => self::hasSecretKey($record, 'webhook_secret')
+                                        ? '•••••••• (configured — leave blank to keep)'
+                                        : 'Enter webhook signing secret'),
+                            ]),
+
+                        KeyValue::make('extra_secret_credentials')
+                            ->label('Additional Secret Credentials (Write-Only)')
+                            ->keyLabel('Secret Key Name (e.g. api_secret, private_key)')
+                            ->valueLabel('New Secret Value')
+                            ->helperText('Optional extra secrets for custom drivers. Always loads empty; non-empty entries are encrypted and merged on save.'),
                     ]),
             ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $settings
+     * @return array<string, mixed>
+     */
+    public static function extractPublicSettings(array $settings): array
+    {
+        return array_filter(
+            $settings,
+            static fn (mixed $value, int|string $key): bool => is_string($key) && ! PaymentGatewayConfig::isSensitiveSettingKey($key),
+            ARRAY_FILTER_USE_BOTH
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $settings
+     * @return array<string, mixed>
+     */
+    public static function extractSecretSettings(array $settings): array
+    {
+        return array_filter(
+            $settings,
+            static fn (mixed $value, int|string $key): bool => is_string($key)
+                && PaymentGatewayConfig::isSensitiveSettingKey($key)
+                && $value !== null
+                && $value !== '',
+            ARRAY_FILTER_USE_BOTH
+        );
+    }
+
+    public static function hasSecretKey(?PaymentGatewayConfig $record, string $key): bool
+    {
+        if (! $record || ! is_array($record->settings)) {
+            return false;
+        }
+
+        $value = $record->settings[$key] ?? null;
+
+        return is_string($value) && $value !== '';
+    }
+
+    /**
+     * Merge submitted non-sensitive settings with existing encrypted secrets and any newly entered write-only secrets.
+     *
+     * @param  array<string, mixed>  $existingSettings
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    public static function mergeSubmittedSettings(array $existingSettings, array $data): array
+    {
+        $merged = self::extractSecretSettings($existingSettings);
+
+        $submittedSettings = is_array($data['settings'] ?? null) ? $data['settings'] : [];
+        foreach ($submittedSettings as $key => $value) {
+            if (! is_string($key) || trim($key) === '') {
+                continue;
+            }
+
+            // Never allow blank submissions in the KeyValue table to wipe an existing secret
+            if (PaymentGatewayConfig::isSensitiveSettingKey($key) && ($value === null || $value === '')) {
+                continue;
+            }
+
+            $merged[$key] = $value;
+        }
+
+        $secretCredentials = is_array($data['secret_credentials'] ?? null) ? $data['secret_credentials'] : [];
+        foreach ($secretCredentials as $key => $value) {
+            if (is_string($key) && is_string($value) && trim($value) !== '') {
+                $merged[$key] = trim($value);
+            }
+        }
+
+        $extraSecrets = is_array($data['extra_secret_credentials'] ?? null) ? $data['extra_secret_credentials'] : [];
+        foreach ($extraSecrets as $key => $value) {
+            if (is_string($key) && trim($key) !== '' && is_string($value) && trim($value) !== '') {
+                $merged[trim($key)] = trim($value);
+            }
+        }
+
+        return $merged;
     }
 
     public static function table(Table $table): Table

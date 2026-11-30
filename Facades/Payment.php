@@ -23,6 +23,8 @@ use Modules\Payment\Services\PaymentService;
  * @method static RefundResponse refund(PaymentModel|string $payment, float $amount, ?string $reason = null)
  * @method static PaymentResponse authorize(PaymentChargeRequest $request, ?string $gateway = null)
  * @method static PaymentResponse capture(PaymentModel|string $payment, ?float $amount = null)
+ * @method static PaymentResponse void(PaymentModel|string $payment)
+ * @method static PaymentModel markAsPaidManually(PaymentModel|string $payment, ?string $transactionReference = null, array $meta = [])
  * @method static PaymentResponse inquire(PaymentModel|string $payment)
  * @method static WebhookResult handleWebhook(string $gateway, Request $request)
  *

@@ -6,6 +6,7 @@ use Filament\Actions\Action;
 use Filament\Forms\Components\TextInput;
 use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ViewRecord;
+use Illuminate\Support\Facades\Gate;
 use Modules\Payment\Enums\PaymentStatus;
 use Modules\Payment\Facades\Payment as PaymentFacade;
 use Modules\Payment\Filament\Resources\PaymentResource;
@@ -22,26 +23,42 @@ class ViewPayment extends ViewRecord
                 ->label('Mark Paid')
                 ->icon('heroicon-o-check-circle')
                 ->color('success')
-                ->visible(fn (Payment $record) => $record->status === PaymentStatus::PENDING)
+                ->authorize('update')
+                ->visible(fn (Payment $record) => $record->status === PaymentStatus::PENDING && Gate::allows('update', $record))
                 ->requiresConfirmation()
                 ->action(function (Payment $record) {
-                    $record->markAsPaid('manual_'.time());
-                    Notification::make()
-                        ->title('Payment marked as paid successfully')
-                        ->success()
-                        ->send();
+                    abort_unless(Gate::allows('update', $record), 403);
+
+                    try {
+                        PaymentFacade::markAsPaidManually($record, null, [
+                            'marked_by_user_id' => auth()->id(),
+                        ]);
+
+                        Notification::make()
+                            ->title('Payment marked as paid successfully')
+                            ->success()
+                            ->send();
+                    } catch (\Throwable $e) {
+                        Notification::make()
+                            ->title('Unable to mark payment as paid')
+                            ->body($e->getMessage())
+                            ->danger()
+                            ->send();
+                    }
                 }),
 
             Action::make('refund')
                 ->label('Refund')
                 ->icon('heroicon-o-arrow-uturn-left')
                 ->color('danger')
-                ->visible(fn (Payment $record) => $record->canBeRefunded())
+                ->authorize('update')
+                ->visible(fn (Payment $record) => $record->canBeRefunded() && $record->supportsGatewayRefund() && Gate::allows('update', $record))
                 ->schema([
                     TextInput::make('amount')
                         ->label('Refund Amount')
                         ->numeric()
                         ->required()
+                        ->minValue(0.01)
                         ->default(fn (Payment $record) => $record->getRemainingRefundableAmount())
                         ->maxValue(fn (Payment $record) => $record->getRemainingRefundableAmount()),
                     TextInput::make('reason')
@@ -49,6 +66,8 @@ class ViewPayment extends ViewRecord
                         ->placeholder('e.g. Customer return'),
                 ])
                 ->action(function (Payment $record, array $data) {
+                    abort_unless(Gate::allows('update', $record), 403);
+
                     try {
                         $response = PaymentFacade::refund($record, (float) $data['amount'], $data['reason'] ?? null);
                         if ($response->isSuccessful) {

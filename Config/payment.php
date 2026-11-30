@@ -63,6 +63,7 @@ return [
 
         'mock' => [
             'enabled' => env('PAYMENT_MOCK_ENABLED', true),
+            'allow_in_production' => (bool) env('PAYMENT_ALLOW_MOCK_IN_PRODUCTION', false),
             'test_mode' => true,
             'simulate' => 'success', // 'success', 'failure', 'action_required'
             'supported_currencies' => ['EUR', 'USD', 'RSD', 'GBP'],

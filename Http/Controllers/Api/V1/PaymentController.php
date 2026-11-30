@@ -9,11 +9,15 @@ use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Routing\Controller;
 use Modules\Payment\DTO\CustomerData;
 use Modules\Payment\DTO\PaymentChargeRequest;
+use Modules\Payment\Enums\PaymentStatus;
+use Modules\Payment\Exceptions\GatewayNotFoundException;
+use Modules\Payment\Exceptions\PaymentException;
 use Modules\Payment\Http\Resources\V1\PaymentGatewayResource;
 use Modules\Payment\Http\Resources\V1\PaymentResource;
 use Modules\Payment\Models\Payment;
 use Modules\Payment\Models\PaymentGatewayConfig;
 use Modules\Payment\Services\PaymentService;
+use Modules\Payment\Support\RedirectUrlValidator;
 
 class PaymentController extends Controller
 {
@@ -30,7 +34,15 @@ class PaymentController extends Controller
     {
         $gateways = PaymentGatewayConfig::query()
             ->active()
-            ->get();
+            ->get()
+            ->filter(function (PaymentGatewayConfig $gateway): bool {
+                try {
+                    return $this->paymentService->gateway($gateway->code)->isAvailable();
+                } catch (\Throwable) {
+                    return false;
+                }
+            })
+            ->values();
 
         return PaymentGatewayResource::collection($gateways);
     }
@@ -50,26 +62,59 @@ class PaymentController extends Controller
 
         $maxAmount = (float) config('payment.api.max_checkout_amount', 100000);
 
+        $safeRedirectRule = static function (string $attribute, mixed $value, \Closure $fail): void {
+            if ($value !== null && ! RedirectUrlValidator::isSafe($value)) {
+                $fail("The {$attribute} must be a safe local path or an allowlisted http(s) URL.");
+            }
+        };
+
         $validated = $request->validate([
-            'amount' => ['required', 'numeric', 'min:0.01', 'max:'.$maxAmount],
-            'currency' => ['required', 'string', 'size:3'],
+            'amount' => [
+                'required',
+                'numeric',
+                'min:0.01',
+                'max:'.$maxAmount,
+                static function (string $attribute, mixed $value, \Closure $fail): void {
+                    $floatVal = (float) $value;
+                    if (! is_finite($floatVal) || abs(($floatVal * 100) - round($floatVal * 100)) > 1e-6) {
+                        $fail("The {$attribute} may not have more than 2 decimal places.");
+                    }
+                },
+            ],
+            'currency' => ['required', 'string', 'size:3', 'regex:/^[A-Za-z]{3}$/'],
             'gateway' => ['nullable', 'string', 'max:50'],
             'description' => ['nullable', 'string', 'max:255'],
+            'payment_method_token' => ['nullable', 'string', 'max:255'],
             'customer_name' => ['nullable', 'string', 'max:255'],
             'customer_email' => ['nullable', 'email', 'max:255'],
             'customer_phone' => ['nullable', 'string', 'max:50'],
-            'return_url' => ['nullable', 'url'],
-            'cancel_url' => ['nullable', 'url'],
-            'metadata' => ['nullable', 'array'],
+            'return_url' => ['nullable', 'string', 'max:2048', $safeRedirectRule],
+            'cancel_url' => ['nullable', 'string', 'max:2048', $safeRedirectRule],
+            'metadata' => ['nullable', 'array', 'max:20'],
+            'metadata.*' => ['nullable', 'scalar', 'max:500'],
         ]);
 
         $currency = strtoupper($validated['currency']);
         $gatewayCode = $validated['gateway'] ?? config('payment.default', 'mock');
-        $gatewayConfig = PaymentGatewayConfig::where('code', $gatewayCode)->first();
-        if ($gatewayConfig && ! empty($gatewayConfig->supported_currencies)
-            && ! in_array($currency, array_map('strtoupper', $gatewayConfig->supported_currencies), true)) {
+
+        try {
+            $driver = $this->paymentService->gateway($gatewayCode);
+        } catch (GatewayNotFoundException $e) {
             return response()->json([
-                'message' => "Currency [{$currency}] is not supported by gateway [{$gatewayCode}].",
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+
+        if (! $driver->isAvailable()) {
+            return response()->json([
+                'message' => "Payment gateway [{$driver->getId()}] is not available.",
+            ], 422);
+        }
+
+        $supportedCurrencies = array_map('strtoupper', $driver->getSupportedCurrencies());
+        if (! empty($supportedCurrencies) && ! in_array($currency, $supportedCurrencies, true)) {
+            return response()->json([
+                'message' => "Currency [{$currency}] is not supported by gateway [{$driver->getId()}].",
             ], 422);
         }
 
@@ -80,32 +125,53 @@ class PaymentController extends Controller
             'ipAddress' => $request->ip(),
         ]);
 
+        $returnUrl = isset($validated['return_url'])
+            ? RedirectUrlValidator::resolve($validated['return_url'])
+            : null;
+        $cancelUrl = isset($validated['cancel_url'])
+            ? RedirectUrlValidator::resolve($validated['cancel_url'])
+            : null;
+
         $chargeRequest = PaymentChargeRequest::make(
-            (float) $validated['amount'],
-            strtoupper($validated['currency'])
+            round((float) $validated['amount'], 2),
+            $currency
         )
             ->withCustomer($customer)
-            ->withUrls($validated['return_url'] ?? null, $validated['cancel_url'] ?? null)
+            ->withUrls($returnUrl, $cancelUrl)
             ->withMetadata($validated['metadata'] ?? []);
 
         if (! empty($validated['description'])) {
             $chargeRequest = $chargeRequest->withDescription($validated['description']);
         }
 
+        if (! empty($validated['payment_method_token'])) {
+            $chargeRequest = $chargeRequest->withPaymentMethodToken($validated['payment_method_token']);
+        }
+
         if ($user) {
             $chargeRequest = $chargeRequest->withPayable($user);
         }
 
-        $response = $this->paymentService->charge($chargeRequest, $validated['gateway'] ?? null);
+        try {
+            $response = $this->paymentService->charge($chargeRequest, $validated['gateway'] ?? null);
+        } catch (PaymentException $e) {
+            return response()->json([
+                'message' => $e->getMessage(),
+            ], 422);
+        }
+
+        $isSuccess = ! $response->isFailed();
 
         return response()->json([
-            'success' => $response->isSuccessful() || $response->isActionRequired() || $response->isPending(),
+            'success' => $isSuccess,
             'status' => $response->status->value,
             'reference' => $response->reference,
             'transaction_id' => $response->transactionId,
             'redirect_url' => $response->redirectUrl,
+            'action_type' => $response->actionType?->value,
+            'action_data' => $response->actionData,
             'error_message' => $response->errorMessage,
-        ], 201);
+        ], $isSuccess ? 201 : 422);
     }
 
     /**
@@ -119,6 +185,33 @@ class PaymentController extends Controller
 
         $query = Payment::query()->latest('id');
 
+        if ($request->filled('status')) {
+            $status = PaymentStatus::tryFrom((string) $request->query('status'));
+            if ($status !== null) {
+                $query->where('status', $status->value);
+            }
+        }
+
+        if ($request->filled('gateway')) {
+            $query->where('gateway', (string) $request->query('gateway'));
+        }
+
+        if ($request->filled('reference')) {
+            $query->where('reference', 'like', '%'.(string) $request->query('reference').'%');
+        }
+
+        if ($request->filled('customer_email')) {
+            $query->where('customer_email', 'like', '%'.(string) $request->query('customer_email').'%');
+        }
+
+        if ($request->filled('from_date')) {
+            $query->whereDate('created_at', '>=', (string) $request->query('from_date'));
+        }
+
+        if ($request->filled('to_date')) {
+            $query->whereDate('created_at', '<=', (string) $request->query('to_date'));
+        }
+
         return PaymentResource::collection($query->paginate($perPage)->withQueryString());
     }
 
@@ -128,6 +221,7 @@ class PaymentController extends Controller
     public function show(string $uuidOrReference): PaymentResource
     {
         $payment = Payment::query()
+            ->with('transactions')
             ->where('uuid', $uuidOrReference)
             ->orWhere('reference', $uuidOrReference)
             ->firstOrFail();
@@ -154,11 +248,17 @@ class PaymentController extends Controller
             'reason' => ['nullable', 'string', 'max:255'],
         ]);
 
-        $response = $this->paymentService->refund(
-            $payment,
-            (float) $validated['amount'],
-            $validated['reason'] ?? null
-        );
+        try {
+            $response = $this->paymentService->refund(
+                $payment,
+                (float) $validated['amount'],
+                $validated['reason'] ?? null
+            );
+        } catch (PaymentException $e) {
+            return response()->json([
+                'message' => $e->getMessage(),
+            ], 422);
+        }
 
         return response()->json([
             'success' => $response->isSuccessful,

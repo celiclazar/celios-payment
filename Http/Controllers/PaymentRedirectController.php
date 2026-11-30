@@ -8,37 +8,90 @@ use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\DB;
 use Modules\Payment\Contracts\RedirectableGatewayInterface;
 use Modules\Payment\Enums\PaymentStatus;
-use Modules\Payment\Facades\Payment;
+use Modules\Payment\Enums\TransactionType;
+use Modules\Payment\Events\PaymentSucceeded;
+use Modules\Payment\Exceptions\GatewayNotFoundException;
 use Modules\Payment\Models\Payment as PaymentModel;
+use Modules\Payment\Models\PaymentTransaction;
+use Modules\Payment\Services\PaymentService;
+use Modules\Payment\Support\RedirectUrlValidator;
 
 class PaymentRedirectController extends Controller
 {
+    public function __construct(
+        protected PaymentService $paymentService
+    ) {}
+
     /**
      * Handle customer return from offsite payment gateway.
      */
     public function handleReturn(string $gateway, Request $request): RedirectResponse
     {
-        $driver = Payment::gateway($gateway);
+        try {
+            $driver = $this->paymentService->gateway($gateway);
+        } catch (GatewayNotFoundException) {
+            abort(404);
+        }
 
-        if ($driver instanceof RedirectableGatewayInterface) {
+        $flashStatus = 'completed';
+
+        if ($driver->isAvailable() && $driver instanceof RedirectableGatewayInterface) {
             $response = $driver->handleReturn($request);
 
-            if ($response->reference && $response->isSuccessful()) {
-                DB::transaction(function () use ($response): void {
+            $flashStatus = match (true) {
+                $response->status === PaymentStatus::PAID => 'completed',
+                $response->isFailed() => 'failed',
+                $response->status === PaymentStatus::CANCELLED => 'cancelled',
+                default => 'pending',
+            };
+
+            if ($response->reference && $response->status === PaymentStatus::PAID) {
+                $succeededPayment = null;
+
+                DB::transaction(function () use ($gateway, $response, &$succeededPayment): void {
                     $payment = PaymentModel::where('reference', $response->reference)
+                        ->where('gateway', $gateway)
                         ->lockForUpdate()
                         ->first();
 
-                    if ($payment && in_array($payment->status, [PaymentStatus::PENDING, PaymentStatus::ACTION_REQUIRED], true)) {
-                        $payment->markAsPaid($response->transactionId, $response->raw);
+                    if (! $payment || ! in_array($payment->status, [PaymentStatus::PENDING, PaymentStatus::ACTION_REQUIRED], true)) {
+                        return;
                     }
+
+                    $currencyMismatch = $response->currency !== null
+                        && strtoupper($response->currency) !== strtoupper((string) $payment->currency);
+                    $amountMismatch = $response->amount !== null
+                        && PaymentModel::toMinorUnits($response->amount) !== PaymentModel::toMinorUnits($payment->amount);
+
+                    if ($currencyMismatch || $amountMismatch) {
+                        return;
+                    }
+
+                    PaymentTransaction::create([
+                        'payment_id' => $payment->id,
+                        'type' => TransactionType::CHARGE,
+                        'gateway_reference' => $response->transactionId,
+                        'amount' => (float) $payment->amount,
+                        'currency' => $payment->currency,
+                        'status' => PaymentStatus::PAID->value,
+                        'payload' => array_merge($response->raw, ['source' => 'redirect_return']),
+                    ]);
+
+                    $payment->markAsPaid($response->transactionId, $response->raw);
+                    $succeededPayment = $payment->fresh() ?? $payment;
                 });
+
+                if ($succeededPayment !== null) {
+                    event(new PaymentSucceeded($succeededPayment, $response));
+                }
             }
+        } else {
+            $flashStatus = 'pending';
         }
 
-        $returnUrl = $this->resolveSafeRedirectUrl($request->query('return_url'));
+        $returnUrl = RedirectUrlValidator::resolve($request->query('return_url'));
 
-        return redirect($returnUrl)->with('payment_status', 'completed');
+        return redirect($returnUrl)->with('payment_status', $flashStatus);
     }
 
     /**
@@ -46,69 +99,44 @@ class PaymentRedirectController extends Controller
      */
     public function handleCancel(string $gateway, Request $request): RedirectResponse
     {
-        $driver = Payment::gateway($gateway);
+        try {
+            $driver = $this->paymentService->gateway($gateway);
+        } catch (GatewayNotFoundException) {
+            abort(404);
+        }
 
-        if ($driver instanceof RedirectableGatewayInterface) {
+        $flashStatus = 'cancelled';
+
+        if ($driver->isAvailable() && $driver instanceof RedirectableGatewayInterface) {
             $response = $driver->handleCancel($request);
 
             if ($response->reference) {
-                DB::transaction(function () use ($response): void {
+                DB::transaction(function () use ($gateway, $response, &$flashStatus): void {
                     $payment = PaymentModel::where('reference', $response->reference)
+                        ->where('gateway', $gateway)
                         ->lockForUpdate()
                         ->first();
 
+                    if (! $payment) {
+                        return;
+                    }
+
+                    if ($payment->isPaid()) {
+                        $flashStatus = 'completed';
+
+                        return;
+                    }
+
                     // Never downgrade an already finalized (PAID / REFUNDED) payment via a cancel redirect
-                    if ($payment && in_array($payment->status, [PaymentStatus::PENDING, PaymentStatus::ACTION_REQUIRED], true)) {
+                    if (in_array($payment->status, [PaymentStatus::PENDING, PaymentStatus::ACTION_REQUIRED], true)) {
                         $payment->update(['status' => PaymentStatus::CANCELLED]);
                     }
                 });
             }
         }
 
-        $cancelUrl = $this->resolveSafeRedirectUrl($request->query('cancel_url'));
+        $cancelUrl = RedirectUrlValidator::resolve($request->query('cancel_url'));
 
-        return redirect($cancelUrl)->with('payment_status', 'cancelled');
-    }
-
-    /**
-     * Prevent open redirects by allowing only local relative paths or explicitly allowlisted hosts.
-     */
-    protected function resolveSafeRedirectUrl(mixed $candidate): string
-    {
-        if (! is_string($candidate)) {
-            return url('/');
-        }
-
-        $candidate = trim($candidate);
-        if ($candidate === '' || preg_match('/[\r\n\0\\\\]/', $candidate)) {
-            return url('/');
-        }
-
-        // Allow safe same-origin relative paths (reject protocol-relative "//evil.com")
-        if (str_starts_with($candidate, '/') && ! str_starts_with($candidate, '//')) {
-            return url($candidate);
-        }
-
-        if (! filter_var($candidate, FILTER_VALIDATE_URL)) {
-            return url('/');
-        }
-
-        $scheme = strtolower((string) parse_url($candidate, PHP_URL_SCHEME));
-        if (! in_array($scheme, ['http', 'https'], true)) {
-            return url('/');
-        }
-
-        $targetHost = strtolower((string) parse_url($candidate, PHP_URL_HOST));
-        $appHost = strtolower((string) parse_url((string) config('app.url', 'http://localhost'), PHP_URL_HOST));
-        $allowedHosts = array_filter(array_map(
-            static fn ($h): string => strtolower(trim((string) $h)),
-            array_merge([$appHost], (array) config('payment.allowed_redirect_hosts', []))
-        ));
-
-        if ($targetHost === '' || ! in_array($targetHost, $allowedHosts, true)) {
-            return url('/');
-        }
-
-        return $candidate;
+        return redirect($cancelUrl)->with('payment_status', $flashStatus);
     }
 }

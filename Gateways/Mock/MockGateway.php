@@ -30,6 +30,15 @@ class MockGateway extends AbstractGateway implements AuthorizableGatewayInterfac
         return 'Mock / Sandbox Gateway';
     }
 
+    public function isAvailable(): bool
+    {
+        if (app()->isProduction() && ! (bool) $this->config('allow_in_production', false)) {
+            return false;
+        }
+
+        return parent::isAvailable();
+    }
+
     public function charge(PaymentChargeRequest $request): PaymentResponse
     {
         $simulation = $request->options['simulate'] ?? $this->config('simulate', 'success');
@@ -135,7 +144,22 @@ class MockGateway extends AbstractGateway implements AuthorizableGatewayInterfac
 
     public function verifyWebhook(Request $request): bool
     {
-        // Accept unless explicitly simulating bad signature
+        if (! $this->isAvailable()) {
+            return false;
+        }
+
+        $secret = $this->config('webhook_secret');
+        if (is_string($secret) && $secret !== '') {
+            $provided = (string) $request->header('X-Mock-Signature', '');
+
+            return hash_equals($secret, $provided);
+        }
+
+        if (app()->isProduction()) {
+            return false;
+        }
+
+        // Accept in non-production unless explicitly simulating bad signature
         return $request->header('X-Mock-Signature') !== 'invalid';
     }
 
@@ -144,7 +168,8 @@ class MockGateway extends AbstractGateway implements AuthorizableGatewayInterfac
         $event = $request->input('event', 'payment.succeeded');
         $txId = $request->input('transaction_id', 'mock_tx_'.Str::random(12));
         $ref = $request->input('reference');
-        $amount = (float) $request->input('amount', 0);
+        $amount = $request->has('amount') ? (float) $request->input('amount') : null;
+        $currency = $request->filled('currency') ? strtoupper((string) $request->input('currency')) : null;
 
         return WebhookResult::handled(
             eventType: $event,
@@ -152,6 +177,7 @@ class MockGateway extends AbstractGateway implements AuthorizableGatewayInterfac
             paymentReference: $ref,
             newStatus: PaymentStatus::PAID,
             amount: $amount,
+            currency: $currency,
             payload: $request->all()
         );
     }

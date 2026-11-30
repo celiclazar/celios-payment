@@ -14,15 +14,36 @@ class TestPaymentCommand extends Command
                             {amount=50.00 : Amount to charge} 
                             {currency=EUR : Currency code} 
                             {--fail : Simulate gateway decline} 
-                            {--3ds : Simulate 3D-Secure redirect}';
+                            {--3ds : Simulate 3D-Secure redirect}
+                            {--force : Allow executing a test charge in production environment}';
 
     protected $description = 'Test the payment module by processing a test charge';
 
     public function handle(): int
     {
-        $gateway = $this->argument('gateway');
-        $amount = (float) $this->argument('amount');
-        $currency = strtoupper($this->argument('currency'));
+        if (app()->isProduction() && ! $this->option('force')) {
+            $this->error('Refusing to run payment:test in production without --force.');
+
+            return Command::FAILURE;
+        }
+
+        $gateway = (string) $this->argument('gateway');
+        $rawAmount = $this->argument('amount');
+        $currency = strtoupper(trim((string) $this->argument('currency')));
+
+        if (! is_numeric($rawAmount) || (float) $rawAmount <= 0 || ! is_finite((float) $rawAmount)) {
+            $this->error('Amount must be a positive number greater than zero.');
+
+            return Command::FAILURE;
+        }
+
+        if (! preg_match('/^[A-Z]{3}$/', $currency)) {
+            $this->error('Currency must be a valid 3-letter ISO 4217 code (e.g. EUR, USD, RSD).');
+
+            return Command::FAILURE;
+        }
+
+        $amount = round((float) $rawAmount, 2);
 
         $this->info("💳 Initiating test payment of {$amount} {$currency} via [{$gateway}]...");
 

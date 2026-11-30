@@ -62,6 +62,20 @@ class PaymentManager
     }
 
     /**
+     * Forget a cached driver instance (or all cached drivers) so updated config takes effect immediately.
+     */
+    public function forgetDriver(?string $name = null): void
+    {
+        if ($name === null) {
+            $this->drivers = [];
+
+            return;
+        }
+
+        unset($this->drivers[$name]);
+    }
+
+    /**
      * Get the default driver name.
      */
     public function getDefaultDriver(): string
@@ -120,9 +134,12 @@ class PaymentManager
             return $this->$method($config);
         }
 
-        // Check if config specifies a custom driver class
-        if (! empty($config['driver']) && class_exists($config['driver'])) {
-            return $this->app->make($config['driver'], ['config' => $config]);
+        // Check if file config specifies a custom driver class (never allow arbitrary class instantiation from DB settings)
+        $fileDriverClass = $this->app['config']["payment.gateways.{$name}.driver"] ?? null;
+        if (is_string($fileDriverClass)
+            && class_exists($fileDriverClass)
+            && is_subclass_of($fileDriverClass, PaymentGatewayInterface::class)) {
+            return $this->app->make($fileDriverClass, ['config' => $config]);
         }
 
         throw GatewayNotFoundException::forGateway($name);
@@ -147,11 +164,19 @@ class PaymentManager
         try {
             $dbConfig = PaymentGatewayConfig::where('code', $name)->first();
             if ($dbConfig) {
+                $dbSettings = is_array($dbConfig->settings) ? $dbConfig->settings : [];
+                // Never allow DB settings to override the PHP driver class
+                unset($dbSettings['driver']);
+
+                $supportedCurrencies = ! empty($dbConfig->supported_currencies)
+                    ? $dbConfig->supported_currencies
+                    : ($fileConfig['supported_currencies'] ?? []);
+
                 return array_merge($fileConfig, [
                     'enabled' => $dbConfig->is_active,
                     'test_mode' => $dbConfig->is_test_mode,
-                    'supported_currencies' => $dbConfig->supported_currencies ?? ($fileConfig['supported_currencies'] ?? []),
-                ], (array) $dbConfig->settings);
+                    'supported_currencies' => $supportedCurrencies,
+                ], $dbSettings);
             }
         } catch (\Throwable) {
             // DB not yet migrated or table not present

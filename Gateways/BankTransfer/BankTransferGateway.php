@@ -10,6 +10,10 @@ use Modules\Payment\Gateways\AbstractGateway;
 
 class BankTransferGateway extends AbstractGateway implements PaymentGatewayInterface
 {
+    public const PLACEHOLDER_ACCOUNT = '160-0000000000000-00';
+
+    public const PLACEHOLDER_IBAN = 'RS35160000000000000000';
+
     public function getId(): string
     {
         return 'bank_transfer';
@@ -20,14 +24,33 @@ class BankTransferGateway extends AbstractGateway implements PaymentGatewayInter
         return 'Direct Bank Wire Transfer';
     }
 
+    public function isAvailable(): bool
+    {
+        if (! parent::isAvailable()) {
+            return false;
+        }
+
+        if (app()->isProduction()) {
+            $iban = trim((string) $this->config('iban', ''));
+            $account = trim((string) $this->config('account_number', ''));
+
+            $hasRealIban = $iban !== '' && $iban !== self::PLACEHOLDER_IBAN;
+            $hasRealAccount = $account !== '' && $account !== self::PLACEHOLDER_ACCOUNT;
+
+            return $hasRealIban || $hasRealAccount;
+        }
+
+        return true;
+    }
+
     public function charge(PaymentChargeRequest $request): PaymentResponse
     {
         $reference = $request->reference ?? 'BT-'.strtoupper(Str::random(10));
 
         $instructions = [
             'recipient_name' => $this->config('recipient_name', config('app.name', 'Celios CMS')),
-            'account_number' => $this->config('account_number', '160-0000000000000-00'),
-            'iban' => $this->config('iban', 'RS35160000000000000000'),
+            'account_number' => $this->config('account_number', self::PLACEHOLDER_ACCOUNT),
+            'iban' => $this->config('iban', self::PLACEHOLDER_IBAN),
             'swift_bic' => $this->config('swift_bic', 'DBDBRSBG'),
             'payment_reference' => $reference,
             'amount' => $request->amount,

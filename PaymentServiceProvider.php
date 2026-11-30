@@ -4,7 +4,10 @@ namespace Modules\Payment;
 
 use Celios\Core\Models\User;
 use Celios\Core\Services\ModuleRegistry;
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 use Modules\Payment\Console\Commands\TestPaymentCommand;
@@ -67,6 +70,8 @@ class PaymentServiceProvider extends ServiceProvider
         Gate::policy(Payment::class, PaymentPolicy::class);
         Gate::policy(PaymentGatewayConfig::class, PaymentGatewayConfigPolicy::class);
 
+        $this->registerRateLimiters();
+
         if (class_exists(User::class)) {
             User::resolveRelationUsing('payments', fn (User $user) => $user->morphMany(Payment::class, 'payable')->orderByDesc('id'));
             User::resolveRelationUsing('latestPayment', fn (User $user) => $user->morphOne(Payment::class, 'payable')->latestOfMany());
@@ -86,6 +91,29 @@ class PaymentServiceProvider extends ServiceProvider
                     PaymentGatewayResource::class,
                 ],
             ]);
+        }
+    }
+
+    protected function registerRateLimiters(): void
+    {
+        if (RateLimiter::limiter('payments-checkout') === null) {
+            RateLimiter::for('payments-checkout', function (Request $request) {
+                return Limit::perMinute(10)->by((string) $request->ip());
+            });
+        }
+
+        if (RateLimiter::limiter('payments-webhook') === null) {
+            RateLimiter::for('payments-webhook', function (Request $request) {
+                $gateway = (string) $request->route('gateway', 'default');
+
+                return Limit::perMinute(120)->by($request->ip().'|'.$gateway);
+            });
+        }
+
+        if (RateLimiter::limiter('payments-redirect') === null) {
+            RateLimiter::for('payments-redirect', function (Request $request) {
+                return Limit::perMinute(60)->by((string) $request->ip());
+            });
         }
     }
 }
